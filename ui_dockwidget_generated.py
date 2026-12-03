@@ -61,6 +61,68 @@ def _normalise_tab_fonts(tab, keep_small_bold=()):
             w.resize(size)
 
 
+_QWIDGETSIZE_MAX = 16777215
+
+
+def _ui_scale_factor():
+    """How much bigger than the 96-dpi design the text will be drawn.
+
+    The tabs place widgets at fixed pixel positions but size text in points.
+    With Windows display scaling (150%, 200% on 4K screens) and Qt's own
+    high-dpi scaling off, the text grows by the font dpi / 96 while the
+    positions do not, so neighbours overlap. Measured from how many pixels a
+    12pt font really takes (16 at 96 dpi), so it follows whatever dpi Qt uses
+    for text. When Qt does the scaling itself, pixels are logical and this
+    returns 1. Never shrinks (macOS is handled by the compact style instead).
+    """
+    font = QtGui.QFont()
+    font.setPointSizeF(12.0)
+    px = QtGui.QFontInfo(font).pixelSize()
+    factor = px / 16.0 if px > 0 else 1.0
+    return factor if factor > 1.05 else 1.0
+
+
+def _scale_geometry(root, factor):
+    """Scale fixed positions, sizes and size limits under root by factor.
+
+    Widgets inside a layout are left to the layout; only their size limits
+    are scaled.
+    """
+    def scaled(v):
+        return int(round(v * factor))
+
+    # Only widgets placed by hand in plain containers (tab pages, group boxes,
+    # frames). Spin boxes, combos etc. position their own internal children
+    # without a layout, and those must be left alone.
+    containers = (QtWidgets.QWidget, QtWidgets.QGroupBox, QtWidgets.QFrame)
+
+    widgets = [root] + root.findChildren(QtWidgets.QWidget)
+    for w in widgets:
+        if w.objectName().startswith("qt_"):
+            continue
+        parent = w.parentWidget()
+        if (
+            w is not root
+            and parent is not None
+            and type(parent) in containers
+            and parent.layout() is None
+            and not w.isWindow()
+        ):
+            g = w.geometry()
+            w.setGeometry(scaled(g.x()), scaled(g.y()), scaled(g.width()), scaled(g.height()))
+        elif w is not root and not w.objectName():
+            continue  # internal part of a composite widget
+        mn = w.minimumSize()
+        if mn.width() or mn.height():
+            w.setMinimumSize(scaled(mn.width()), scaled(mn.height()))
+        mx = w.maximumSize()
+        if mx.width() < _QWIDGETSIZE_MAX or mx.height() < _QWIDGETSIZE_MAX:
+            w.setMaximumSize(
+                scaled(mx.width()) if mx.width() < _QWIDGETSIZE_MAX else _QWIDGETSIZE_MAX,
+                scaled(mx.height()) if mx.height() < _QWIDGETSIZE_MAX else _QWIDGETSIZE_MAX,
+            )
+
+
 class Ui_mQgsSpinBox_mesh_south_2(object):
     def setupUi(self, mQgsSpinBox_mesh_south_2):
         mQgsSpinBox_mesh_south_2.setObjectName("mQgsSpinBox_mesh_south_2")
@@ -1358,6 +1420,14 @@ class Ui_mQgsSpinBox_mesh_south_2(object):
         self._add_layer_selectors()
         self._spread_data_boxes()
         self._rearrange_param_tabs()
+        # High-dpi screens without Qt scaling: grow the fixed layout with the text
+        self._ui_scale = _ui_scale_factor()
+        if self._ui_scale != 1.0:
+            _scale_geometry(self.dockWidgetContents, self._ui_scale)
+            s = mQgsSpinBox_mesh_south_2.size()
+            mQgsSpinBox_mesh_south_2.resize(
+                int(s.width() * self._ui_scale), int(s.height() * self._ui_scale)
+            )
         # First tab: match the second tab's fonts (the generated per-widget
         # overrides mixed Arial 13px, 9/10/12pt Helvetica and bold titles)
         _normalise_tab_fonts(self.Import_data, keep_small_bold=("label_continue_to_grav_mag",))
@@ -1415,22 +1485,29 @@ class Ui_mQgsSpinBox_mesh_south_2(object):
     def _layout_compression_row(self, gap=8):
         """Lay the compression row out left to right from each widget's own
         size, so it doesn't overlap when the platform font is wider (macOS)."""
-        y = 237
-        x = 10
+        k = getattr(self, "_ui_scale", 1.0)
+
+        def px(v):
+            return int(round(v * k))
+
+        gap = px(gap)
+        y = px(237)
+        x = px(10)
         cb = self.checkBox_use_compression
-        cb.setGeometry(x, y, cb.sizeHint().width() + 4, 17)
+        cb.setGeometry(x, y, cb.sizeHint().width() + 4, max(px(17), cb.sizeHint().height()))
         x = cb.geometry().right() + gap
         lbl = self.label_compression_rate
-        lbl.setGeometry(x, y, lbl.sizeHint().width() + 2, 16)
+        lbl.setGeometry(x, y, lbl.sizeHint().width() + 2, max(px(16), lbl.sizeHint().height()))
         x = lbl.geometry().right() + 4
         spin = self.mQgsDoubleSpinBox_compression_ratio
-        spin.setGeometry(x, y, 111, 20)
+        spin.setGeometry(x, y, px(111), px(20))
         x = spin.geometry().right() + 2 * gap
         est = self.label_memory_estimate
-        est.setGeometry(x, y + 3, est.sizeHint().width() + 2, 16)
+        est.setGeometry(x, y + px(3), est.sizeHint().width() + 2, max(px(16), est.sizeHint().height()))
         x = est.geometry().right() + 4
         val = self.memory_label
-        val.setGeometry(x, y + 3, max(val.sizeHint().width() + 2, 60), 16)
+        val.setGeometry(x, y + px(3), max(val.sizeHint().width() + 2, px(60)),
+                        max(px(16), val.sizeHint().height()))
 
     def _rearrange_param_tabs(self, shift_advanced=22):
         """Survey settings (sensor height, magnetic field) live on the Global

@@ -3182,6 +3182,19 @@ pv.Render()
             )
             return False
 
+        # Tomofast-x crashes (segfault in the cross-gradient setup) if either
+        # problem weight is zero in a joint inversion
+        if self.global_experimentType == 3 and (
+            self.dlg.mQgsDoubleSpinBox_grav_weight.value() == 0.0
+            or self.dlg.mQgsDoubleSpinBox_magn_weight.value() == 0.0
+        ):
+            self.iface.messageBar().pushMessage(
+                "Joint inversion needs non-zero gravity and magnetic problem weights",
+                level=Qgis.MessageLevel.Warning,
+                duration=30,
+            )
+            return False
+
         self.setupMesh()
 
         if self.global_experimentType == 1:
@@ -5616,6 +5629,12 @@ pv.Render()
             self.dlg.groupBox_magn_model_damping.setEnabled(True)
             self.dlg.groupBox_magn_admm.setEnabled(True)
             self.global_experimentType = 3
+            # A single-field save zeroes the other field's weight; joint
+            # inversion needs both non-zero, so restore the UI defaults
+            if self.dlg.mQgsDoubleSpinBox_grav_weight.value() == 0.0:
+                self.dlg.mQgsDoubleSpinBox_grav_weight.setValue(1.0)
+            if self.dlg.mQgsDoubleSpinBox_magn_weight.value() == 0.0:
+                self.dlg.mQgsDoubleSpinBox_magn_weight.setValue(2e-6)
             if not self.dlg.lineEdit_targetMisfit.text().strip():
                 self.dlg.lineEdit_targetMisfit.setText("1e-7")
 
