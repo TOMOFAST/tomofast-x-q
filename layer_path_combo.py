@@ -83,16 +83,88 @@ def _accepts(kind, layer, path):
     return False
 
 
+def _disconnect_all(signal_slots):
+    while signal_slots:
+        signal, slot = signal_slots.pop()
+        try:
+            signal.disconnect(slot)
+        except (TypeError, RuntimeError):
+            pass
+
+
+_SAVED_ONLY = (
+    "Only layers saved to disk are listed: unsaved scratch layers and "
+    "temporary processing outputs are not. Save a layer to a file first "
+    "(and click Save Layer Edits after drawing or editing) to use it here."
+)
+
+_KIND_HINTS = {
+    "grav_mag": "Choose a data layer open in QGIS: a GeoTIFF/ERS grid or a "
+                "CSV point layer.",
+    "dtm": "Choose a DTM open in QGIS: a GeoTIFF raster.",
+    "roi": "Choose a mesh ROI open in QGIS: a polygon layer, or a 2-node "
+           "line for a 2D profile (shapefile or GeoPackage).",
+}
+
+
 class LayerPathCombo(QtWidgets.QComboBox):
     """Lists eligible saved layers, plus the current on-disk file if any."""
 
     PLACEHOLDER = "(select layer)"
 
+    def _update_tooltip(self):
+        tip = "%s\n\n%s" % (_KIND_HINTS.get(self._kind, ""), _SAVED_ONLY)
+        path = self.selected_path()
+        if path:
+            tip += "\n\nSelected file: " + path
+        self.setToolTip(tip.strip())
+
     def __init__(self, parent, kind):
         super().__init__(parent)
         self._kind = kind
         self._disk_path = ""
+        self._layer_paths = {}  # layer id -> file path of the listed layers
         self.refresh()
+        self.currentIndexChanged.connect(lambda _i: self._update_tooltip())
+        # Keep the list in step with the project, not just when it is opened
+        project = QgsProject.instance()
+        self._project_signals = [
+            (project.layersAdded, self._on_layers_added),
+            (project.layersRemoved, self._on_layers_removed),
+            (project.cleared, self._on_project_changed),
+            (project.readProject, self._on_project_changed),
+        ]
+        for signal, slot in self._project_signals:
+            signal.connect(slot)
+        # A plain function, as the combo's own methods can't run once it is gone
+        signals = self._project_signals
+        self.destroyed.connect(lambda *_: _disconnect_all(signals))
+
+    def _disconnect_project(self):
+        _disconnect_all(self._project_signals)
+
+    def _safe_refresh(self):
+        try:
+            self.refresh()
+        except RuntimeError:  # combo already deleted (plugin unloaded)
+            self._disconnect_project()
+
+    def _on_layers_added(self, *_):
+        # A new file layer may only get its source once QGIS finishes adding it
+        QtCore.QTimer.singleShot(0, self._safe_refresh)
+
+    def _on_layers_removed(self, layer_ids):
+        # Removing the layer a path was taken from clears that path too, so
+        # the combo doesn't keep showing it as a "File:" entry.
+        for layer_id in layer_ids:
+            path = self._layer_paths.pop(layer_id, "")
+            if path and _norm(path) == _norm(self._disk_path):
+                self._disk_path = ""
+        self._safe_refresh()
+
+    def _on_project_changed(self, *_):
+        self._disk_path = ""
+        self._safe_refresh()
 
     def showPopup(self):
         self.refresh()  # layers may have been added/saved since last open
@@ -116,6 +188,7 @@ class LayerPathCombo(QtWidgets.QComboBox):
         self.clear()
         self.addItem(self.PLACEHOLDER, "")
         seen = set()
+        self._layer_paths = {}
         for layer in QgsProject.instance().mapLayers().values():
             path = layer_disk_path(layer)
             if not path or not _accepts(self._kind, layer, path):
@@ -125,6 +198,7 @@ class LayerPathCombo(QtWidgets.QComboBox):
             self.setItemData(idx, layer.id(), _LAYER_ROLE)
             self.setItemData(idx, path, QtCore.Qt.ItemDataRole.ToolTipRole)
             seen.add(_norm(path))
+            self._layer_paths[layer.id()] = path
         if self._disk_path and _norm(self._disk_path) not in seen:
             self.addItem("File: " + os.path.basename(self._disk_path), self._disk_path)
             self.setItemData(
@@ -136,7 +210,7 @@ class LayerPathCombo(QtWidgets.QComboBox):
                 index = i
                 break
         self.setCurrentIndex(index)
-        self.setToolTip(self.selected_path())
+        self._update_tooltip()
         self.blockSignals(False)
 
 

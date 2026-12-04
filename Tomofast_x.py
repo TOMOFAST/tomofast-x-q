@@ -2135,10 +2135,49 @@ pv.Render()
             return
         self._load_ROI_path(path)
 
+    def _roi_layer_problem(self, path, layer):
+        """Why the ROI file can't be used yet, or "" if it is fine.
+
+        The ROI is read from the file on disk, so shapes drawn in QGIS but not
+        yet saved (Save Layer Edits) are invisible to it.
+        """
+        unsaved = [
+            lyr.name()
+            for lyr in QgsProject.instance().mapLayers().values()
+            if isinstance(lyr, QgsVectorLayer)
+            and lyr.isModified()
+            and layer_disk_path(lyr)
+            and os.path.normcase(os.path.normpath(layer_disk_path(lyr)))
+            == os.path.normcase(os.path.normpath(path))
+        ]
+        if unsaved:
+            return (
+                "Mesh ROI layer '{}' has unsaved edits: click Save Layer Edits, "
+                "then load the mesh ROI again".format(unsaved[0])
+            )
+        has_shape = any(
+            f.hasGeometry() and not f.geometry().isEmpty() for f in layer.getFeatures()
+        )
+        if not has_shape:
+            return (
+                "Mesh ROI layer '{}' is empty: draw a polygon (or a 2-node line "
+                "for a 2D profile), click Save Layer Edits, then load it again".format(
+                    os.path.basename(path)
+                )
+            )
+        return ""
+
     def _load_ROI_path(self, path):
+        layer = QgsVectorLayer(path, "ROI", "ogr")
+        if layer.isValid():
+            problem = self._roi_layer_problem(path, layer)
+            if problem:
+                self.iface.messageBar().pushMessage(
+                    problem, level=Qgis.MessageLevel.Warning, duration=20
+                )
+                return
         self.ROIFileName = path
         self.dlg.lineEdit_ROI_path.setText(self.ROIFileName)
-        layer = QgsVectorLayer(self.ROIFileName, "ROI", "ogr")
         if layer.isValid():
             if self.global_experimentType == 1 or self.global_experimentType == 3:
                 proj = self.grav_proj_out
@@ -2182,6 +2221,20 @@ pv.Render()
                     duration=8,
                 )
             else:
+                # NaN or empty extent: the shapes did not survive reprojection
+                # (e.g. the ROI layer's CRS is missing or wrong)
+                ext = result.extent()
+                if ext.isNull() or not all(
+                    math.isfinite(v)
+                    for v in (ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum())
+                ):
+                    self.iface.messageBar().pushMessage(
+                        "Could not get the extent of the mesh ROI after reprojecting it "
+                        "to {}: check the ROI layer's CRS".format(proj),
+                        level=Qgis.MessageLevel.Warning,
+                        duration=20,
+                    )
+                    return
                 self.is_2d = False
                 self.profile_line_pts = None
                 self.update_model_grid_size()
