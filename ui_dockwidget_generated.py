@@ -1420,6 +1420,7 @@ class Ui_mQgsSpinBox_mesh_south_2(object):
         self._add_layer_selectors()
         self._spread_data_boxes()
         self._rearrange_param_tabs()
+        self._add_grav_remove_mean()
         # High-dpi screens without Qt scaling: grow the fixed layout with the text
         self._ui_scale = _ui_scale_factor()
         if self._ui_scale != 1.0:
@@ -1481,6 +1482,17 @@ class Ui_mQgsSpinBox_mesh_south_2(object):
             self.lineEdit_ROI_path_select,
             [self.comboBox_layer_ROI_path, self.pushButton_ROI_browse],
         )
+
+    def _add_grav_remove_mean(self):
+        """'Remove mean' option for the gravity data, in the free space under
+        Assign fields (the group is enabled whenever gravity data is used)."""
+        cb = QtWidgets.QCheckBox(self.groupBox_grav_fields)
+        cb.setObjectName("checkBox_grav_remove_mean")
+        # Applies to gridded and point gravity data alike, though the rest of
+        # this group is only used for points
+        cb.setText("Remove mean from raster or\npoint grav data")
+        cb.setGeometry(QtCore.QRect(10, 130, 240, 38))
+        self.checkBox_grav_remove_mean = cb
 
     def _layout_compression_row(self, gap=8):
         """Lay the compression row out left to right from each widget's own

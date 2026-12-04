@@ -252,6 +252,12 @@ class Tomofast_x:
                 str,
                 "epsg",
             ],
+            "anomalies.grav.removeMean": [
+                self.grav_removeMean,
+                self.dlg.checkBox_grav_remove_mean,
+                int,
+                "check",
+            ],
             "anomalies.magn.proj.in": [
                 self.magn_proj_in,
                 self.dlg.mQgsProjectionSelectionWidget_magn_in,
@@ -3273,11 +3279,13 @@ pv.Render()
 
                 try:
                     self._reuse_note = ""
+                    self._mean_note = ""
                     result = self.save_outputs()
                     if result:
                         saved_to = self.dlg.lineEdit_output_directory_path.text()
-                        if self._reuse_note:
-                            saved_to += " (" + self._reuse_note + ")"
+                        notes = [n for n in (self._reuse_note, self._mean_note) if n]
+                        if notes:
+                            saved_to += " (" + "; ".join(notes) + ")"
                         self.iface.messageBar().pushMessage(
                             "Files saved to ",
                             saved_to,
@@ -3286,6 +3294,7 @@ pv.Render()
                         )
                         self.update_memory_size()
                         self.save_parameter_file()
+                        self._warn_if_grav_offset()
                         for name in ("Sampled", "elevation_grid", "Extracted Data"):
                             for lyr in QgsProject.instance().mapLayersByName(name):
                                 QgsProject.instance().removeMapLayer(lyr.id())
@@ -3393,6 +3402,7 @@ pv.Render()
         # Tomofast-x sees a mesh with boundaries parallel to X & Y.
         # QGIS display functions back-project to world coords for visualisation.
 
+        self._remove_grav_mean()
         self.tidy_layers()
 
         # Clean up internal intermediate files used only during processing.
@@ -3405,6 +3415,61 @@ pv.Render()
         self._check_data_counts()
         self._write_grid_signature(signature)
         return True
+
+    def _remove_grav_mean(self):
+        """Subtract the mean of each gravity data column in data_grav.csv,
+        when 'Remove mean from raster or point grav data' is ticked."""
+        if self.global_experimentType not in (1, 3):
+            return
+        if not self.dlg.checkBox_grav_remove_mean.isChecked():
+            return
+        path = os.path.join(self.global_outputFolderPath, "data_grav.csv")
+        with open(path) as fh:
+            header = fh.readline()
+        df = pd.read_csv(path, sep=" ", skiprows=1, header=None)
+        means = []
+        for col in df.columns[3:]:  # x y z, then 1 or more data components
+            m = df[col].mean()  # NaN rows are skipped, and dropped later
+            df[col] = df[col] - m
+            means.append(m)
+        with open(path, "w") as fh:
+            fh.write(header)
+        df.to_csv(path, sep=" ", header=False, index=False, mode="a")
+        # Shown in the "Files saved" message
+        self._mean_note = "gravity mean removed: {}".format(
+            ", ".join("{:.4g}".format(m) for m in means)
+        )
+
+    def _warn_if_grav_offset(self):
+        """Warn when all gravity values have the same sign.
+
+        That usually means a regional or constant offset is still in the data
+        (e.g. Noddy models, which use absolute densities); the inversion can
+        only fit it with very large densities in the padding and at depth.
+        """
+        if self.global_experimentType not in (1, 3) or self._n_components("grav") != 1:
+            return
+        path = os.path.join(self.global_outputFolderPath, "data_grav.csv")
+        try:
+            values = pd.read_csv(
+                path, sep=" ", skiprows=1, header=None, usecols=[3]
+            )[3].dropna()
+        except Exception:
+            return
+        if values.empty or (values.min() <= 0 <= values.max()):
+            return
+        sign = "positive" if values.min() > 0 else "negative"
+        self.iface.messageBar().pushMessage(
+            "Gravity data",
+            "All gravity values are {} ({:.4g} to {:.4g}, mean {:.4g}): remove the "
+            "regional, or tick 'Remove mean from raster or point grav data' (Step 2b) and save again, "
+            "or the model will put large densities in the padding and at depth "
+            "to fit the offset".format(
+                sign, values.min(), values.max(), values.mean()
+            ),
+            level=Qgis.MessageLevel.Warning,
+            duration=0,
+        )
 
     def _check_data_counts(self):
         """Stop before writing a paramfile that Tomofast-x would reject with
@@ -3476,6 +3541,8 @@ pv.Render()
                 "nComponents": self._n_components(kind),
                 "sensor_height": getattr(self, f"global_{kind}_sensor_height"),
             }
+        if "grav" in sig:
+            sig["grav"]["removeMean"] = self.dlg.checkBox_grav_remove_mean.isChecked()
         # JSON round trip so tuples/numpy floats compare equal to a loaded file
         return json.loads(json.dumps(sig, default=float))
 
@@ -5119,6 +5186,11 @@ pv.Render()
             self.f_params.write(
                 "#anomalies.grav.proj.out             = {}\n".format(self.grav_proj_out)
             )
+            self.f_params.write(
+                "#anomalies.grav.removeMean           = {}\n".format(
+                    int(self.dlg.checkBox_grav_remove_mean.isChecked())
+                )
+            )
 
         if self.global_experimentType == 2 or self.global_experimentType == 3:
             self.f_params.write(
@@ -6029,6 +6101,13 @@ pv.Render()
             "_ - or .), e.g. mag_Bx.tif, mag_By.tif, mag_Bz.tif.\n"
             "Select any one of them; the others are found automatically."
         )
+        self.dlg.checkBox_grav_remove_mean.setToolTip(
+            "Subtract the mean of the gravity data before inversion (applied to "
+            "data_grav.csv when the files are saved). Use it when the data carry "
+            "a constant offset, e.g. Noddy models, which use absolute densities; "
+            "otherwise the inversion fits the offset with large densities in the "
+            "padding and at depth\n\n[#anomalies.grav.removeMean]"
+        )
         self.dlg.pushButton_grav_data_path.setToolTip(
             "Select a gravity dataset in csv, tif or ers format\n\n[anomalies.grav.data.file]"
         )
@@ -6209,6 +6288,7 @@ pv.Render()
         self._roi_layer_id = None  # reprojected ROI layer added to the project
         self._dtm_crs = None  # (in, out) CRS the DTM was last loaded against
         self._joint_raster_crs = {}  # joint mode: CRS of each loaded raster
+        self.grav_removeMean = 0  # subtract the mean from data_grav.csv on save
         self.is_2d = False
         self.profile_line_pts = None  # [(x1,y1),(x2,y2)] in output CRS when is_2d
         self.modelGrid_size = [0, 0, 0]
