@@ -3315,8 +3315,30 @@ pv.Render()
                 if os.path.exists(fpath):
                     os.remove(fpath)
 
+        self._check_data_counts()
         self._write_grid_signature(signature)
         return True
+
+    def _check_data_counts(self):
+        """Stop before writing a paramfile that Tomofast-x would reject with
+        "Wrong dimensions in inversion_arrays_allocate_aux"."""
+        exp = self.global_experimentType
+        for kind, label, active in (
+            ("grav", "gravity", exp in (1, 3)),
+            ("magn", "magnetic", exp in (2, 3)),
+        ):
+            if not active or getattr(self, f"forward_data_{kind}_nData", 0) > 0:
+                continue
+            if self.global_dataType == "points":
+                raise ValueError(
+                    f"The {label} data file has no usable points: check the file "
+                    f"has data rows and that the x, y and data fields are assigned."
+                )
+            raise ValueError(
+                f"No {label} data values fall inside the mesh: check that the {label} "
+                f"grid covers the mesh area (and the gravity data in a joint "
+                f"inversion) and that its Input CRS is correct."
+            )
 
     # ------------------------------------------------------------------
     # Reuse of grid and data files when only inversion settings change
@@ -3489,7 +3511,8 @@ pv.Render()
         )
         temp_data = temp_data.dropna()
         data_len = len(temp_data)
-        if self.global_experimentType == 1:
+        # A joint run tidies both files, so go by the file, not the run type
+        if os.path.basename(fileName1) == "data_grav.csv":
             self.forward_data_grav_nData = data_len
         else:
             self.forward_data_magn_nData = data_len
