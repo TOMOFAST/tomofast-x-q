@@ -39,6 +39,7 @@ from qgis.core import (
     Qgis,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsRectangle,
     QgsVectorLayer,
     QgsProject,
     QgsRasterLayer,
@@ -2286,6 +2287,59 @@ pv.Render()
                 duration=15,
             )
 
+    def _set_joint_raster_crs(self):
+        """Joint inversion of two rasters: warp both to one CRS so the magnetic
+        grid is sampled on the same mesh as the gravity grid.
+
+        - both in metres: use the gravity raster's CRS
+        - one lat/long and the other in metres: use the metre-based one (so
+          only the lat/long raster is actually reprojected)
+        - both lat/long: the WGS 84 UTM zone at the centre of the gravity
+          raster, as Tomofast-x needs a mesh in metres
+        Until both rasters are loaded, the loaded one keeps its own CRS.
+        Returns the chosen CRS (authid).
+        """
+        grav, grav_ext = self._joint_raster_crs.get("grav", (None, None))
+        magn, magn_ext = self._joint_raster_crs.get("magn", (None, None))
+        if grav and magn:
+            grav_geo = QgsCoordinateReferenceSystem(grav).isGeographic()
+            magn_geo = QgsCoordinateReferenceSystem(magn).isGeographic()
+            if grav_geo and magn_geo:
+                target = self._utm_crs_for(grav, grav_ext.center())
+            elif grav_geo:
+                target = magn
+            else:
+                target = grav
+        else:
+            target = grav or magn
+        self.grav_proj_out = target
+        self.magn_proj_out = target
+        crs = QgsCoordinateReferenceSystem(target)
+        self.dlg.mQgsProjectionSelectionWidget_grav_out.setCrs(crs)
+        self.dlg.mQgsProjectionSelectionWidget_magn_out.setCrs(crs)
+        if grav and magn and grav != magn:
+            self.iface.messageBar().pushMessage(
+                "Joint inversion",
+                "Gravity ({}) and magnetic ({}) grids are in different CRSs: "
+                "both will be reprojected to {}".format(grav, magn, target),
+                level=Qgis.MessageLevel.Info,
+                duration=20,
+            )
+        return target
+
+    @staticmethod
+    def _utm_crs_for(crs_authid, point):
+        """authid of the WGS 84 UTM zone containing `point` (given in crs_authid)."""
+        to_wgs84 = QgsCoordinateTransform(
+            QgsCoordinateReferenceSystem(crs_authid),
+            QgsCoordinateReferenceSystem("EPSG:4326"),
+            QgsProject.instance(),
+        )
+        p = to_wgs84.transform(point)
+        lon = ((p.x() + 180.0) % 360.0) - 180.0
+        zone = min(int((lon + 180.0) // 6) + 1, 60)
+        return "EPSG:{}".format((32600 if p.y() >= 0 else 32700) + zone)
+
     # (input, output) CRS that the DTM and ROI are reprojected to
     def _main_crs(self):
         if self.global_experimentType in (1, 3):
@@ -2785,7 +2839,8 @@ pv.Render()
         temp.commitChanges()
 
         QgsProject.instance().addMapLayer(temp)
-        if self.global_elevType == 2:
+        # The DTM layer may not be open when a save reuses earlier files
+        if self.global_elevType == 2 and QgsProject.instance().mapLayersByName("Reprojected DTM"):
             self.sample_elevation()
 
     # extract dtm values based on mesh locations
@@ -3135,19 +3190,45 @@ pv.Render()
 
             proj = self.data_raster_layer.crs().authid()
 
-            if self.global_experimentType == 1:
-                self.grav_proj_in = proj
-                self.grav_proj_out = proj
-            elif self.global_experimentType == 2:
-                self.magn_proj_in = proj
-                self.magn_proj_out = proj
+            if self.global_experimentType in (1, 2):
+                kind = "grav" if self.global_experimentType == 1 else "magn"
+                setattr(self, f"{kind}_proj_in", proj)
+                # Tomofast-x needs a mesh in metres: lat/long grids go to UTM
+                target = proj
+                if QgsCoordinateReferenceSystem(proj).isGeographic():
+                    target = self._utm_crs_for(proj, extent.center())
+                    extent = QgsCoordinateTransform(
+                        QgsCoordinateReferenceSystem(proj),
+                        QgsCoordinateReferenceSystem(target),
+                        QgsProject.instance(),
+                    ).transformBoundingBox(extent)
+                    self.iface.messageBar().pushMessage(
+                        "Lat/long grid",
+                        "The {} grid ({}) will be reprojected to UTM ({}) so the "
+                        "mesh is in metres".format(
+                            "gravity" if kind == "grav" else "magnetic", proj, target
+                        ),
+                        level=Qgis.MessageLevel.Info,
+                        duration=20,
+                    )
+                setattr(self, f"{kind}_proj_out", target)
+                getattr(self.dlg, f"mQgsProjectionSelectionWidget_{kind}_out").setCrs(
+                    QgsCoordinateReferenceSystem(target)
+                )
             else:  # joint (experimentType == 3): use dataType to assign the correct proj
                 if dataType == "grav":
                     self.grav_proj_in = proj
-                    self.grav_proj_out = proj
                 else:  # magn
                     self.magn_proj_in = proj
-                    self.magn_proj_out = proj
+                self._joint_raster_crs[dataType] = (proj, QgsRectangle(extent))
+                target = self._set_joint_raster_crs()
+                # mesh limits in the shared CRS, not this raster's own
+                if target != proj:
+                    extent = QgsCoordinateTransform(
+                        QgsCoordinateReferenceSystem(proj),
+                        QgsCoordinateReferenceSystem(target),
+                        QgsProject.instance(),
+                    ).transformBoundingBox(extent)
 
             minx = extent.xMinimum()
             miny = extent.yMinimum()
@@ -3191,13 +3272,15 @@ pv.Render()
                 )[-1]
 
                 try:
+                    self._reuse_note = ""
                     result = self.save_outputs()
                     if result:
-
+                        saved_to = self.dlg.lineEdit_output_directory_path.text()
+                        if self._reuse_note:
+                            saved_to += " (" + self._reuse_note + ")"
                         self.iface.messageBar().pushMessage(
                             "Files saved to ",
-                            self.dlg.lineEdit_output_directory_path.text(),
-                            "Directory",
+                            saved_to,
                             level=Qgis.MessageLevel.Success,
                             duration=15,
                         )
@@ -3261,6 +3344,10 @@ pv.Render()
         # they match an earlier save, reuse its files and just rewrite the paramfile.
         signature = self._grid_inputs_signature()
         if self._reuse_grid_files(signature):
+            # Files are reused as they are, but still show them in QGIS as a
+            # full save would (mesh points and the data layers)
+            self.load_mesh_vector()
+            self.tidy_layers()
             return True
 
         # Remove any old signature first so a failed rebuild is never reused
@@ -3469,12 +3556,11 @@ pv.Render()
                         setattr(self, f"filename_{kind}", out_dir + f"/data_{kind}.csv")
                         setattr(self, f"datacol_{kind}", "data1")
 
-            self.iface.messageBar().pushMessage(
-                "Grid and data unchanged",
-                "copied from {} - only the paramfile was rewritten".format(folder)
-                if copied else "only the paramfile was rewritten",
-                level=Qgis.MessageLevel.Info,
-                duration=15,
+            # Shown as part of the "Files saved" message, which would otherwise
+            # cover a separate message straight away
+            self._reuse_note = (
+                "grid and data unchanged, reused from {}; only the paramfile was rewritten".format(folder)
+                if copied else "grid and data unchanged, so only the paramfile was rewritten"
             )
             return True
         return False
@@ -3591,9 +3677,12 @@ pv.Render()
                 print("Failed to load layer.")
 
             if self.global_experimentType == 3:
-                self.tidy_data(temp_file_path1, fileName2, dataName2)
+                # Own file: the grav layer above keeps reading data_temp.csv
+                # from disk, so overwriting it would turn its values into NaN
+                temp_file_path2 = self.global_outputFolderPath + "/data_temp_magn.csv"
+                self.tidy_data(temp_file_path2, fileName2, dataName2)
 
-                uri = f"file:///{temp_file_path1}?type=csv&delimiter=,%20&quote=&xField=x&yField=y&detectTypes=no&geomType=Point&spatialIndex=no&crs={proj1}"
+                uri = f"file:///{temp_file_path2}?type=csv&delimiter=,%20&quote=&xField=x&yField=y&detectTypes=no&geomType=Point&spatialIndex=no&crs={proj1}"
 
                 layer = QgsVectorLayer(uri, dataName2, "delimitedtext")
 
@@ -6119,6 +6208,7 @@ pv.Render()
         self._roi_crs = None  # output CRS the ROI was last loaded against
         self._roi_layer_id = None  # reprojected ROI layer added to the project
         self._dtm_crs = None  # (in, out) CRS the DTM was last loaded against
+        self._joint_raster_crs = {}  # joint mode: CRS of each loaded raster
         self.is_2d = False
         self.profile_line_pts = None  # [(x1,y1),(x2,y2)] in output CRS when is_2d
         self.modelGrid_size = [0, 0, 0]
